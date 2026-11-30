@@ -15,7 +15,7 @@
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$MspVersion = '2.0.0'
+$MspVersion = '2.1.0'
 $MspHome    = Join-Path $env:LOCALAPPDATA 'msp'
 $BinDir     = Join-Path $MspHome 'bin'
 $ProfilsDir = Join-Path $MspHome 'profils'
@@ -150,6 +150,8 @@ function Initialize-Config {
             'distro =',
             '# navigateur : firefox, chrome ou edge',
             'navigateur = firefox',
+            '# lanceurs du panneau : "Nom=commande ; Nom2=commande2" (vide = detection des CLI LLM connues)',
+            'lanceurs =',
             '# tailscale : on = Tailscale reste hors du tunnel de l''appli Mullvad',
             'tailscale = on',
             'port_socks = 25344',
@@ -174,6 +176,27 @@ function Get-Mode([string]$profil) {
     if ($p.Contains($profil)) { return $p[$profil] }
     if ($profil -in 'direct', 'vpn', 'proxy', 'tunnel') { return $profil }
     Stop-Msp "profil inconnu : '$profil'. Profils : $(($p.Keys) -join ', ') ($ConfFile)"
+}
+
+$LanceursConnus = [ordered]@{
+    'Claude Code' = 'claude'; 'Codex' = 'codex'; 'Gemini' = 'gemini'; 'Aider' = 'aider'
+    'OpenCode' = 'opencode'; 'Goose' = 'goose'; 'Copilot' = 'copilot'; 'Cursor' = 'cursor-agent'
+}
+
+# reglage "lanceurs = Nom=commande ; Nom2=commande2". Vide : detection des CLI connues.
+function Get-Lanceurs {
+    $v = Get-Reglage 'lanceurs'
+    if ($v) {
+        return @($v -split ';' | Where-Object { $_ -match '=' } | ForEach-Object {
+            $k, $c = $_ -split '=', 2; [pscustomobject]@{ Nom = $k.Trim(); Commande = $c.Trim() } })
+    }
+    return @($LanceursConnus.Keys | Where-Object { Get-Command $LanceursConnus[$_] -ErrorAction SilentlyContinue } |
+             ForEach-Object { [pscustomobject]@{ Nom = $_; Commande = $LanceursConnus[$_] } })
+}
+
+function Test-AppAccount {
+    if (-not (Get-MullvadExe)) { return $false }
+    return [bool](Invoke-Mullvad account get | Where-Object { $_ -match 'Mullvad account:\s*\d' })
 }
 
 function Get-Reglage([string]$cle, [string]$defaut = '') {
@@ -421,11 +444,16 @@ function Start-Proxy([string]$filtre) {
     Set-Content (Join-Path $ProxyDir 'relais') $r.hostname
     # appli Mullvad connectee : wireproxy sort hors de son tunnel (pas de double tunnel)
     if ((Get-AppState) -eq 'connected') { Set-ExeMode $WpExe 'direct' }
-    $p = Start-Process -FilePath $WpExe -ArgumentList '-s', '-c', "`"$WpConf`"" -WindowStyle Hidden -PassThru
-    Set-Content $WpPid $p.Id
+    # lance via WMI : hors de l'arbre (et du job) du processus appelant
+    $si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+    $r0 = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = "`"$WpExe`" -s -c `"$WpConf`""; CurrentDirectory = $ProxyDir; ProcessStartupInformation = $si }
+    if ($r0.ReturnValue -ne 0) { Stop-Msp "lancement de wireproxy impossible ($($r0.ReturnValue))." }
+    Set-Content $WpPid $r0.ProcessId
+    $p = Get-Process -Id $r0.ProcessId -ErrorAction SilentlyContinue
     for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 750
-        if ($p.HasExited) { Stop-Msp "wireproxy s'est arrete (port $socks ou $http deja utilise ?)." }
+        if (-not $p -or $p.HasExited) { Stop-Msp "wireproxy s'est arrete (port $socks ou $http deja utilise ?)." }
         $j = Get-ProxyEgress
         if ($j -and $j.mullvad_exit_ip) { Write-Info "proxy actif : $($r.hostname), sortie $($j.ip)"; return }
     }
@@ -457,6 +485,14 @@ function Remove-Proxy {
 }
 
 # ---------------------------------------------------------------- tunnel strict (WSL)
+
+function Get-WslRunning {
+    $enc = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::Unicode
+        return @(& wsl.exe -l --running -q 2>$null | ForEach-Object { "$_".Trim([char]0, ' ') } | Where-Object { $_ })
+    } catch { return @() } finally { [Console]::OutputEncoding = $enc }
+}
 
 function Get-Distro {
     $d = Get-Reglage 'distro'
@@ -572,13 +608,14 @@ function Start-Inherited([string]$file, [string]$arguments) {
     return $p.ExitCode
 }
 
-# run : programme de longue duree (defaut : claude ; tunnel : shell WSL)
+# run : programme de longue duree (defaut : shell)
 function Invoke-Run([string]$profil, [string[]]$rest) {
     $mode = Get-Mode $profil
     $o = Split-Opts $rest
     if ($mode -eq 'tunnel') { exit (Invoke-WslMsp (@('run', $profil, '--') + $o.Cmd) -Compte) }
 
-    $cmd = if ($o.Cmd.Count) { $o.Cmd } else { @('claude') }
+    if (-not $o.Cmd.Count) { Invoke-Exec $profil (@('--') + @('powershell.exe', '-NoLogo')) }
+    $cmd = $o.Cmd
     $t = Resolve-Target $cmd[0]
     $arg = @($t.Prefix) + @($cmd | Select-Object -Skip 1)
     switch ($mode) {
@@ -598,7 +635,12 @@ function Invoke-Exec([string]$profil, [string[]]$rest) {
     $mode = Get-Mode $profil
     $o = Split-Opts $rest
     if (-not $o.Cmd.Count) { Stop-Msp 'usage : msp exec <profil> -- commande args' }
-    if ($mode -eq 'tunnel') { exit (Invoke-WslMsp (@('run', $profil, '--') + $o.Cmd) -Compte) }
+    $ligne = $null
+    if ($o.Cmd[0] -eq '--ligne') { $ligne = ($o.Cmd | Select-Object -Skip 1) -join ' ' }
+    if ($mode -eq 'tunnel') {
+        $c = if ($null -ne $ligne) { @('sh', '-c', $ligne) } else { $o.Cmd }
+        exit (Invoke-WslMsp (@('run', $profil, '--') + $c) -Compte)
+    }
 
     switch ($mode) {
         'vpn'    { Assert-AppVpn $profil $o.Connect; $shell = Get-ProfileShell $profil 'vpn' }
@@ -607,7 +649,9 @@ function Invoke-Exec([string]$profil, [string[]]$rest) {
                    $pe = Get-ProxyEnv; foreach ($k in $pe.Keys) { Set-Item "env:$k" $pe[$k] } }
     }
     Set-ProfileEnv $profil $mode
-    $line = ($o.Cmd | ForEach-Object { ConvertTo-CmdArg "$_" }) -join ' '
+    # sortie en UTF-8 pour les programmes lances (client MCP, outils qui lisent la sortie)
+    if ($env:MSP_UTF8) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { } }
+    $line = if ($null -ne $ligne) { $ligne } else { ($o.Cmd | ForEach-Object { ConvertTo-CmdArg "$_" }) -join ' ' }
     Write-Info "profil '$profil' ($mode) : $line"
     exit (Start-Inherited $shell ('/d /s /c "' + $line + '"'))
 }
@@ -706,11 +750,14 @@ function Invoke-Navigateur([string]$profil, [string[]]$rest) {
 function Get-Etat([switch]$SansReseau) {
     $proxyOn = [bool](Get-ProxyProcess)
     $relaisProxy = if (Test-Path (Join-Path $ProxyDir 'relais')) { (Get-Content (Join-Path $ProxyDir 'relais') -Raw).Trim() } else { '' }
-    $tun = @{ actif = $false; relais = ''; distro = '' }
+    $tun = [ordered]@{ actif = $false; relais = ''; distro = ''; wsl = 'absent' }
     try {
-        $distro = Get-Distro; $tun.distro = $distro
-        $s = (& wsl.exe -d $distro -u root -e sh -c '/usr/local/bin/msp tunnel status 2>/dev/null' 2>$null) -join ' '
-        if ($s -match 'actif') { $tun.actif = $true; if ($s -match '\(([^)]+)\)') { $tun.relais = $Matches[1] } }
+        $distro = Get-Distro; $tun.distro = $distro; $tun.wsl = 'arrete'
+        if ((Get-WslRunning) -contains $distro) {
+            $tun.wsl = 'demarre'
+            $s = (& wsl.exe -d $distro -u root -e sh -c '/usr/local/bin/msp tunnel status 2>/dev/null' 2>$null) -join ' '
+            if ($s -match 'actif') { $tun.actif = $true; if ($s -match '\(([^)]+)\)') { $tun.relais = $Matches[1] } }
+        }
     } catch { }
     $p = Get-Profils
     return [ordered]@{
@@ -720,6 +767,8 @@ function Get-Etat([switch]$SansReseau) {
         tunnel     = $tun
         profils    = @($p.Keys | ForEach-Object { [ordered]@{ nom = $_; mode = $p[$_] } })
         navigateur = (Get-Reglage 'navigateur' 'firefox')
+        lanceurs   = @(Get-Lanceurs | ForEach-Object { [ordered]@{ nom = $_.Nom; commande = $_.Commande } })
+        compte     = [bool](Test-AppAccount)
     }
 }
 
@@ -817,12 +866,122 @@ function Invoke-Ui([string[]]$rest) {
     }
 }
 
+# ---------------------------------------------------------------- serveur MCP (stdio)
+# Protocole MCP (JSON-RPC 2.0, une ligne par message). Utilisable par tout client
+# LLM compatible MCP. Chaque outil tourne dans un processus enfant : stdout ne
+# transporte que du JSON-RPC, et l'enfant n'herite jamais du stdin du client.
+
+$McpInstructions = 'msp choisit la sortie reseau de chaque commande. Profils : direct (IP reelle), vpn (appli Mullvad), proxy (tunnel msp, outils compatibles proxy), tunnel (strict, tout passe par Mullvad ou rien). Pour une cible a ne pas toucher depuis l''IP reelle : profil en mode tunnel. Pour un service qui bloque les VPN : direct. En cas d''echec reseau inattendu : msp_check.'
+
+function Get-McpTools {
+    $profil = @{ type = 'string'; description = 'nom du profil (voir msp_etat), ex. direct, proxy, strict' }
+    return @(
+        [ordered]@{ name = 'msp_etat'; description = 'Etat de msp : appli Mullvad, proxy, tunnel, profils et leurs modes.'
+                    inputSchema = [ordered]@{ type = 'object'; properties = @{} } },
+        [ordered]@{ name = 'msp_check'; description = 'IP de sortie reelle de chaque profil (ou d''un seul).'
+                    inputSchema = [ordered]@{ type = 'object'; properties = @{ profil = $profil } } },
+        [ordered]@{ name = 'msp_exec'; description = 'Execute une ligne de commande dans un profil et renvoie sortie et code de retour. Windows : cmd ; profil tunnel : sh dans WSL/Linux.'
+                    inputSchema = [ordered]@{ type = 'object'; required = @('profil', 'commande')
+                        properties = [ordered]@{ profil = $profil
+                            commande = @{ type = 'string'; description = 'ligne de commande' }
+                            delai = @{ type = 'integer'; description = 'secondes avant arret (defaut 120, max 1800)' } } } },
+        [ordered]@{ name = 'msp_proxy'; description = 'Active ou coupe le proxy msp (tunnel Mullvad local).'
+                    inputSchema = [ordered]@{ type = 'object'; required = @('action'); properties = @{ action = @{ type = 'string'; enum = @('on', 'off') } } } },
+        [ordered]@{ name = 'msp_tunnel'; description = 'Active ou coupe le tunnel strict (WSL/Linux).'
+                    inputSchema = [ordered]@{ type = 'object'; required = @('action'); properties = @{ action = @{ type = 'string'; enum = @('on', 'off') } } } }
+    )
+}
+
+function Invoke-MspChild([string[]]$a, [int]$delai = 120) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" ' + (($a | ForEach-Object { ConvertTo-CmdArg "$_" }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['MSP_QUIET'] = '1'
+    $psi.EnvironmentVariables['MSP_UTF8'] = '1'
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+    $fini = $p.WaitForExit([Math]::Min([Math]::Max($delai, 1), 1800) * 1000)
+    if (-not $fini) { & taskkill.exe /T /F /PID $p.Id 2>&1 | Out-Null; $p.WaitForExit(5000) | Out-Null }
+    $o = $out.Result; $e = $err.Result
+    $max = 100000
+    if ($o.Length -gt $max) { $o = $o.Substring(0, $max) + "`n[... sortie tronquee]" }
+    if ($e.Length -gt 20000) { $e = $e.Substring(0, 20000) + "`n[... tronque]" }
+    $code = if ($fini) { $p.ExitCode } else { 124 }
+    $txt = $o.TrimEnd()
+    if ($e.Trim()) { $txt += "`n[stderr]`n" + $e.TrimEnd() }
+    if (-not $fini) { $txt += "`n[arrete apres $delai s]" }
+    return @{ texte = "$txt`n[code $code]".Trim(); erreur = ($code -ne 0) }
+}
+
+function Invoke-McpTool([string]$name, $a) {
+    $g = { param($k) if ($a -and $a.PSObject.Properties[$k]) { "$($a.$k)" } else { '' } }
+    switch ($name) {
+        'msp_etat'   { return Invoke-MspChild @('etat') 60 }
+        'msp_check'  { $p = & $g 'profil'; return Invoke-MspChild (@('check') + $(if ($p) { @($p) } else { @() })) 120 }
+        'msp_exec'   {
+            $p = & $g 'profil'; $c = & $g 'commande'; $d = & $g 'delai'
+            if (-not $p -or -not $c) { return @{ texte = 'profil et commande requis'; erreur = $true } }
+            $d = if ($d -match '^\d+$') { [int]$d } else { 120 }
+            return Invoke-MspChild @('exec', $p, '--', '--ligne', $c) $d
+        }
+        'msp_proxy'  { $x = & $g 'action'; if ($x -notin 'on', 'off') { return @{ texte = 'action : on ou off'; erreur = $true } }; return Invoke-MspChild @('proxy', $x) 120 }
+        'msp_tunnel' { $x = & $g 'action'; if ($x -notin 'on', 'off') { return @{ texte = 'action : on ou off'; erreur = $true } }; return Invoke-MspChild @('tunnel', $x) 180 }
+        default      { return @{ texte = "outil inconnu : $name"; erreur = $true } }
+    }
+}
+
+function Start-McpServer {
+    $utf8 = New-Object Text.UTF8Encoding $false
+    $in  = New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8)
+    $out = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
+    $out.AutoFlush = $true; $out.NewLine = "`n"
+    while ($null -ne ($line = $in.ReadLine())) {
+        if (-not $line.Trim()) { continue }
+        try { $req = $line | ConvertFrom-Json } catch { continue }
+        $hasId = [bool]$req.PSObject.Properties['id']
+        $res = $null; $err = $null
+        try {
+            switch ("$($req.method)") {
+                'initialize' {
+                    $v = if ($req.params -and $req.params.protocolVersion) { $req.params.protocolVersion } else { '2025-06-18' }
+                    $res = [ordered]@{ protocolVersion = $v; capabilities = @{ tools = @{} }
+                                       serverInfo = [ordered]@{ name = 'msp'; version = $MspVersion }; instructions = $McpInstructions }
+                }
+                'tools/list' { $res = @{ tools = @(Get-McpTools) } }
+                'tools/call' {
+                    $r = Invoke-McpTool "$($req.params.name)" $req.params.arguments
+                    $res = [ordered]@{ content = @(@{ type = 'text'; text = $r.texte }); isError = [bool]$r.erreur }
+                }
+                'ping'       { $res = @{} }
+                default      { if ($hasId) { $err = @{ code = -32601; message = "methode inconnue : $($req.method)" } } }
+            }
+        } catch { $err = @{ code = -32603; message = "$_" } }
+        if (-not $hasId) { continue }
+        $msg = [ordered]@{ jsonrpc = '2.0'; id = $req.id }
+        if ($err) { $msg.error = $err } else { $msg.result = $res }
+        $out.WriteLine(($msg | ConvertTo-Json -Depth 20 -Compress))
+    }
+}
+
+function Show-McpConfig {
+    $ps1 = Join-Path $BinDir 'msp.ps1'
+    $cfg = [ordered]@{ mcpServers = [ordered]@{ msp = [ordered]@{
+        command = 'powershell.exe'; args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ps1, 'mcp') } } }
+    $cfg | ConvertTo-Json -Depth 6
+}
+
 function Show-Aide {
 @"
 msp $MspVersion
 
-  msp run  <profil> [--connecter] [-- programme]   session (defaut : claude ; tunnel : shell WSL)
-  msp exec <profil> -- commande                    commande ponctuelle
+  msp run  <profil> [--connecter] [-- programme]   session (defaut : shell)
+  msp exec <profil> -- commande args               commande ponctuelle
+  msp exec <profil> -- --ligne "cmd1 && cmd2"      ligne de shell brute (cmd sous Windows, sh en tunnel)
+  msp mcp [config]                                 serveur MCP (stdio) pour tout client LLM
   msp terminal <profil> [-- commande]              nouvelle fenetre de terminal
   msp navigateur <profil> [firefox|chrome|edge] [url]
   msp proxy  on [relais] | off | status | oublier
@@ -866,6 +1025,7 @@ switch ($verb) {
     'nettoyer'   { Invoke-Nettoyer $rest }
     'tailscale'  { Set-TailscaleBypass; Write-Info "Tailscale hors du tunnel de l'appli : $((Get-TailscaleExes) -join ', ')" }
     'ui'         { Invoke-Ui $rest }
+    'mcp'        { if ($sub -eq 'config') { Show-McpConfig } else { Start-McpServer } }
     'maj'        { Invoke-Maj }
     'desinstaller' { Invoke-Desinstaller }
     'version'    { "msp $MspVersion" }

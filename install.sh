@@ -25,6 +25,8 @@ fetch() {   # fetch <chemin dans le depot> <destination>
 mkdir -p "$bin"
 fetch linux/msp "$bin/msp"
 chmod 755 "$bin/msp"
+mkdir -p "$HOME/.local/share/msp"
+fetch linux/msp_mcp.py "$HOME/.local/share/msp/msp_mcp.py"
 
 if [ -d "$HOME/.claude" ]; then
     mkdir -p "$HOME/.claude/skills/msp"
@@ -34,4 +36,4 @@ fi
 
 case ":$PATH:" in *":$bin:"*) ;; *) echo "[msp] ajoutez $bin a votre PATH (ex. dans ~/.bashrc : export PATH=\"\$HOME/.local/bin:\$PATH\")";; esac
 command -v mullvad >/dev/null 2>&1 || echo "[msp] ATTENTION : Mullvad VPN n'est pas installe (https://mullvad.net/download)."
-echo "[msp] installe ($ref). Essayez : msp status    Desinstaller : msp desinstaller"
+echo "[msp] installe ($ref). Essayez : msp status    Serveur MCP : msp mcp config    Desinstaller : msp desinstaller"

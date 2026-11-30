@@ -3,12 +3,12 @@
 Profils Mullvad par fenêtre. Windows et WSL sortent en direct, seules les fenêtres choisies passent par Mullvad (ou l'inverse). Tailscale reste joignable.
 
 ```
-msp terminal strict      # terminal WSL : tout passe par Mullvad ou rien ne sort
-msp navigateur proxy     # navigateur isolé via Mullvad
-msp run direct           # Claude hors VPN
+msp terminal strict -- codex   # agent LLM dans WSL : tout passe par Mullvad ou rien ne sort
+msp navigateur proxy           # navigateur isolé via Mullvad
+msp run direct                 # shell hors VPN
 ```
 
-Windows 10/11 et Linux. Sans droits admin sous Windows.
+Windows 10/11 et Linux. Sans droits admin sous Windows. Utilisable par n'importe quel agent LLM : ligne de commande, serveur MCP, consignes prêtes ([docs/agents.md](docs/agents.md)).
 
 ## Installation
 
@@ -37,15 +37,17 @@ Prérequis : un compte Mullvad. L'appli Mullvad est facultative pour les modes `
 
 ## Panneau (Windows)
 
-Panneau noir collé à la fenêtre de l'appli Mullvad quand elle est ouverte. Icône `msp` dans la zone de notification sinon. Lancé au démarrage de la session.
+Onglet `msp` accroché au bord de la fenêtre Mullvad. Un clic ouvre le panneau collé à côté. Il suit la fenêtre, se réduit et se cache avec elle, ne lui prend pas le focus. Icône `msp` dans la zone de notification pour l'ouvrir seul. Lancé au démarrage de la session.
 
-Il affiche l'état de l'appli, du proxy et du tunnel, ouvre terminal, Claude ou navigateur dans chaque profil, et gère les exclusions de l'appli.
+Le panneau affiche l'appli, le proxy et le tunnel, ouvre dans le profil choisi un terminal, le navigateur ou un agent LLM détecté (Claude Code, Codex, Gemini, Aider, OpenCode, Goose, Copilot, Cursor ; liste réglable par `lanceurs` dans `reglages.conf`), et gère les exclusions de l'appli.
 
 ## Commandes
 
 ```
-msp run  <profil> [-- programme]        session (défaut : claude ; tunnel : shell)
+msp run  <profil> [-- programme]        session (défaut : shell)
 msp exec <profil> -- commande           commande ponctuelle
+msp exec <profil> -- --ligne "a && b"   ligne de shell brute
+msp mcp [config]                        serveur MCP (stdio)
 msp terminal <profil> [-- commande]     nouvelle fenêtre
 msp navigateur <profil> [firefox|chrome|edge] [url]
 msp proxy  on [relais] | off | status | oublier
@@ -70,7 +72,7 @@ proxy = proxy
 strict = tunnel
 ```
 
-`%APPDATA%\msp\reglages.conf` : relais, distro WSL, navigateur, ports, `tailscale = on`.
+`%APPDATA%\msp\reglages.conf` : relais, distro WSL, navigateur, ports, `tailscale = on`, `lanceurs = Nom=commande ; ...`.
 
 ## Tailscale
 

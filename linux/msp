@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 RAW_BASE="https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles"
 API="https://api.mullvad.net"
 CHECK_URL="https://am.i.mullvad.net/json"
@@ -282,13 +282,9 @@ cmd_run() {
     if [ "${1:-}" = "--connecter" ]; then connect=1; shift; fi
     if [ "${1:-}" = "--" ]; then shift; fi
     if [ $# -eq 0 ]; then
-        if [ "$mode" = tunnel ]; then
-            local sh_user
-            sh_user=$(getent passwd "${MSP_USER:-${SUDO_USER:-$(id -un)}}" | cut -d: -f7)
-            set -- "${sh_user:-/bin/bash}" -l
-        else
-            set -- claude
-        fi
+        local sh_user
+        sh_user=$(getent passwd "${MSP_USER:-${SUDO_USER:-$(id -un)}}" | cut -d: -f7)
+        set -- "${sh_user:-${SHELL:-/bin/sh}}" -l
     fi
     export MSP_PROFIL="$profil" MSP_MODE="$mode"
 
@@ -381,18 +377,42 @@ cmd_desinstaller() {
     fi
     rm -rf "$CONF_DIR" "$HOME/.claude/skills/msp"
     rm -f "$HOME/.local/bin/msp"
+    rm -rf "$HOME/.local/share/msp"
     info "msp desinstalle. L'appli Mullvad n'est pas touchee."
+}
+
+mcp_script() {
+    local d
+    for d in "$(dirname "$(readlink -f "$0")")" "$HOME/.local/share/msp" /usr/local/share/msp; do
+        [ -f "$d/msp_mcp.py" ] && { echo "$d/msp_mcp.py"; return; }
+    done
+    die "msp_mcp.py introuvable (reinstallez msp)."
+}
+
+cmd_mcp() {
+    if [ "${1:-}" = config ]; then
+        printf '{
+  "mcpServers": {
+    "msp": { "command": "%s", "args": ["mcp"] }
+  }
+}
+' "$(readlink -f "$0")"
+        return
+    fi
+    has python3 || die "python3 requis pour le serveur MCP."
+    exec python3 "$(mcp_script)"
 }
 
 aide() {
     cat <<EOF
 msp $VERSION
 
-  msp run  <profil> [--connecter] [-- commande]   lance (defaut : claude ; tunnel : shell)
+  msp run  <profil> [--connecter] [-- commande]   lance (defaut : shell)
   msp exec <profil> -- commande                   idem, commande ponctuelle
   msp tunnel on [relais] | off | status | oublier
   msp check [profil]    IP de sortie
   msp status
+  msp mcp [config]      serveur MCP (stdio) pour tout client LLM
   msp list | config | maj | desinstaller | version
 
 Modes : vpn (appli Mullvad), direct (hors tunnel), tunnel (isole, msp)
@@ -409,6 +429,7 @@ case "$verb" in
     list)         profils | awk '{printf "%-12s %s\n", $1, $2}' ;;
     config)       init_config; "${EDITOR:-nano}" "$CONF_FILE" ;;
     maj)          cmd_maj ;;
+    mcp)          cmd_mcp "$@" ;;
     desinstaller) cmd_desinstaller ;;
     version)      echo "msp $VERSION" ;;
     *)            aide ;;

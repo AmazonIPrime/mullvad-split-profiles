@@ -21,7 +21,7 @@ msp exec proxy -- curl -s https://cible
 msp exec strict -- nmap -sT cible      # Linux, dans WSL sous Windows
 ```
 
-stdin, stdout et code de sortie transmis. `MSP_QUIET=1` coupe les messages `[msp]`.
+stdin, stdout et code de sortie transmis. `MSP_QUIET=1` coupe les messages `[msp]`. Ligne de shell brute : `msp exec <profil> -- --ligne "a && b"`.
 
 - Cible à ne pas toucher depuis l'IP réelle (reverse, OSINT actif, scans, échantillons) : profil `tunnel`. `proxy` seulement pour du HTTP(S) avec un outil qui respecte le proxy.
 - Service qui bloque les IP de VPN, VPN d'entreprise, SSH, liste blanche : `direct`.

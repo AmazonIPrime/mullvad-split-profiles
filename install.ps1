@@ -56,4 +56,4 @@ if (-not $mv -and -not (Test-Path (Join-Path $env:ProgramFiles 'Mullvad VPN\reso
 $ui = Join-Path $bin 'msp-ui.ps1'
 Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'msp-ui' -Value "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ui`""
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ui`""
-Write-Host "[msp] installe ($ref). Panneau : ouvrez l'appli Mullvad, ou l'icone msp. Desinstaller : msp desinstaller"
+Write-Host "[msp] installe ($ref). Panneau : ouvrez l'appli Mullvad, ou l'icone msp. Desinstaller : msp desinstaller  Serveur MCP : msp mcp config"
