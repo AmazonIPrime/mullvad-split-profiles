@@ -33,7 +33,7 @@ Le split tunneling de Mullvad ne fonctionne pas pareil selon le système :
 Windows :
 
 ```powershell
-git clone https://github.com/<compte>/mullvad-split-profiles
+git clone https://github.com/AmazonIPrime/mullvad-split-profiles
 cd mullvad-split-profiles
 powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
@@ -41,7 +41,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 Linux :
 
 ```sh
-git clone https://github.com/<compte>/mullvad-split-profiles
+git clone https://github.com/AmazonIPrime/mullvad-split-profiles
 cd mullvad-split-profiles
 sh linux/install.sh
 ```
