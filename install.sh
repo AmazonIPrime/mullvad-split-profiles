@@ -12,7 +12,7 @@ raw="https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles/$ref"
 bin="$HOME/.local/bin"
 here=""
 case "$0" in
-    */install.sh|install.sh) d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd); [ -f "$d/linux/msp" ] && here="$d" ;;
+    */install.sh|install.sh) d=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd); [ -f "$d/linux/msp" ] && here="$d" ;;
 esac
 
 fetch() {   # fetch <chemin dans le depot> <destination>
