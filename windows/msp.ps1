@@ -28,6 +28,8 @@ $ProfilsDir = Join-Path $MspHome 'profils'
 $ConfDir    = Join-Path $env:APPDATA 'msp'
 $ConfFile   = Join-Path $ConfDir 'profils.conf'
 $CheckUrl   = 'https://am.i.mullvad.net/json'
+$MspVersion = '1.0.0'
+$RawBase    = 'https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles'
 
 # ---------------------------------------------------------------- utilitaires
 
@@ -367,6 +369,38 @@ function Invoke-Supprimer([string]$profil) {
     Write-Info "copies et exclusions du profil '$profil' supprimees (le profil reste dans $ConfFile)."
 }
 
+function Invoke-Maj {
+    $ref = if ($env:MSP_REF) { $env:MSP_REF } else { 'main' }
+    Write-Info "mise a jour depuis $RawBase/$ref ..."
+    $tmp = Join-Path $env:TEMP 'msp-install.ps1'
+    Invoke-WebRequest -UseBasicParsing "$RawBase/$ref/install.ps1" -OutFile $tmp
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $tmp
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+}
+
+function Invoke-Desinstaller {
+    # exclusions Mullvad posees par msp, copies d'exe, lanceurs, PATH, skill, config
+    $root = [IO.Path]::GetFullPath($ProfilsDir).TrimEnd('\') + '\'
+    try {
+        foreach ($e in Get-Exclusions) {
+            if (([IO.Path]::GetFullPath($e)).StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                Invoke-Mullvad split-tunnel app remove $e | Out-Null
+            }
+        }
+    } catch { Write-Warn2 "exclusions Mullvad non retirees : $_" }
+    $bin  = Join-Path $MspHome 'bin'
+    $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($path) {
+        $new = (($path -split ';') | Where-Object { $_ -and ($_.TrimEnd('\') -ine $bin) }) -join ';'
+        [Environment]::SetEnvironmentVariable('Path', $new, 'User')
+    }
+    $skill = Join-Path $env:USERPROFILE '.claude\skills\msp'
+    foreach ($d in @($ProfilsDir, $ConfDir, $skill)) { if (Test-Path $d) { Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue } }
+    # le dossier bin contient ce script : suppression differee
+    Start-Process -WindowStyle Hidden cmd.exe -ArgumentList "/d /c timeout /t 2 >nul & rmdir /s /q `"$MspHome`""
+    Write-Info "msp desinstalle (exclusions, copies, PATH, skill et profils retires). Mullvad lui-meme n'est pas touche."
+}
+
 function Show-Aide {
 @"
 msp : profils Mullvad par session
@@ -379,6 +413,9 @@ msp : profils Mullvad par session
   msp nettoyer [--oui]    retire les exclusions Mullvad hors msp (confirmation sauf --oui)
   msp supprimer <profil>  retire les copies et exclusions d'un profil
   msp config              ouvre $ConfFile
+  msp maj                 met a jour msp depuis GitHub
+  msp desinstaller        retire msp et tout ce qu'il a pose
+  msp version
 
 Modes : vpn    = force dans le tunnel (refuse si Mullvad coupe ou si la sortie n'est pas Mullvad)
         direct = programme et enfants hors du tunnel
@@ -404,5 +441,8 @@ switch ($verb) {
     'nettoyer'  { Invoke-Nettoyer $rest }
     'supprimer' { if (-not $rest.Count) { Stop-Msp 'usage : msp supprimer <profil>' }; Invoke-Supprimer $rest[0] }
     'config'    { Initialize-Config; Start-Process notepad.exe $ConfFile }
+    'maj'       { Invoke-Maj }
+    'desinstaller' { Invoke-Desinstaller }
+    'version'   { "msp $MspVersion" }
     default     { Show-Aide }
 }

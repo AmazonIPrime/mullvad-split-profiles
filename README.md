@@ -9,7 +9,7 @@ msp run vpn       # session dans le tunnel
 msp run direct    # session hors tunnel
 ```
 
-Fonctionne sous **Windows** (PowerShell 5.1+) et **Linux** (bash). Aucun droit administrateur requis.
+Fonctionne sous **Windows 10/11** (PowerShell 5.1+) et **Linux** (bash, cgroup v2). Aucun droit administrateur requis. Testé avec Mullvad 2025.14 (Windows) et 2026.5 (Linux).
 
 ## Le problème
 
@@ -30,21 +30,27 @@ Le split tunneling de Mullvad ne fonctionne pas pareil selon le système :
 
 ## Installation
 
-Windows :
+Prérequis : [Mullvad VPN](https://mullvad.net/download) installé et connecté à un compte.
+
+**Windows** (PowerShell) :
 
 ```powershell
-git clone https://github.com/AmazonIPrime/mullvad-split-profiles
-cd mullvad-split-profiles
-powershell -ExecutionPolicy Bypass -File windows\install.ps1
+irm https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles/main/install.ps1 | iex
 ```
 
-Linux :
+**Linux** :
 
 ```sh
-git clone https://github.com/AmazonIPrime/mullvad-split-profiles
-cd mullvad-split-profiles
-sh linux/install.sh
+curl -fsSL https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles/main/install.sh | sh
 ```
+
+Rien n'est installé en dehors du compte utilisateur : le script va dans `%LOCALAPPDATA%\mspin` (Windows, ajouté au PATH) ou `~/.local/bin` (Linux). Si Claude Code est présent, le skill `msp` est ajouté dans `~/.claude/skills/msp`.
+
+Depuis un clone du dépôt : `powershell -ExecutionPolicy Bypass -File install.ps1` ou `sh install.sh`.
+
+Pour installer une version précise : `MSP_REF=v1.0.0` avant la commande (par exemple `$env:MSP_REF='v1.0.0'` sous PowerShell).
+
+Mettre à jour : `msp maj`. Désinstaller : `msp desinstaller` (retire les exclusions posées par msp, les copies, le PATH, le skill et les profils ; Mullvad lui-même n'est pas touché).
 
 ## Utilisation
 
@@ -57,6 +63,9 @@ msp list                profils définis
 msp config              édite le fichier des profils
 msp nettoyer [--oui]    (Windows) retire les exclusions hors msp (confirmation sauf --oui)
 msp supprimer <profil>  (Windows) retire les copies et exclusions d'un profil
+msp maj                 met à jour depuis GitHub
+msp desinstaller        retire msp et tout ce qu'il a posé
+msp version
 ```
 
 Exemples :
@@ -118,6 +127,7 @@ alias claude-direct='msp run direct --'
 - Windows, `msp run` : la cible doit être un `.exe` autonome ou un lanceur npm (`claude`, etc.). Pour tout le reste, utilisez `msp exec`, qui passe par un `cmd.exe` propre au profil.
 - Les services système (Docker, Tailscale...) ne sont pas des enfants de la session : msp ne les route pas.
 - Windows : un programme exclu pour tout le poste dans l'appli Mullvad reste exclu même lancé depuis la session vpn. `msp status` les liste, `msp nettoyer` propose de les retirer.
+- macOS n'est pas pris en charge.
 - Linux : `mullvad-exclude` dépend du support cgroup de la distribution. En cas d'erreur, vérifiez que le split tunneling marche avec `mullvad-exclude curl https://am.i.mullvad.net/connected`.
 - msp ne remplace pas le mode « verrouillage » (lockdown) de Mullvad : il empêche de lancer une session vpn quand le tunnel est coupé, il ne coupe pas une session déjà lancée si le tunnel tombe ensuite.
 

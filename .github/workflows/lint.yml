@@ -1,0 +1,21 @@
+name: lint
+on: [push, pull_request]
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning linux/msp install.sh windows/msp.sh
+  powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: |
+          $bad = 0
+          foreach ($f in 'windows/msp.ps1', 'install.ps1') {
+            $e = $null
+            [void][Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$e)
+            if ($e.Count) { $e | ForEach-Object { Write-Host "$f : $_" }; $bad++ }
+          }
+          if ($bad) { exit 1 }
