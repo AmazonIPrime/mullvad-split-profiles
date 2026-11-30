@@ -21,9 +21,13 @@ function Get-SourceFile([string]$rel, [string]$dst) {
 New-Item -ItemType Directory -Force $bin | Out-Null
 Get-SourceFile 'windows/msp.ps1' (Join-Path $bin 'msp.ps1')
 Get-SourceFile 'windows/msp.sh'  (Join-Path $bin 'msp')
-# le lanceur Git Bash doit etre en fins de ligne LF
-$p = Join-Path $bin 'msp'
-[IO.File]::WriteAllText($p, ([IO.File]::ReadAllText($p) -replace "`r`n", "`n"))
+Get-SourceFile 'windows/msp-ui.ps1' (Join-Path $bin 'msp-ui.ps1')
+Get-SourceFile 'linux/msp' (Join-Path $bin 'msp-linux')
+# scripts shell : fins de ligne LF
+foreach ($f in 'msp', 'msp-linux') {
+    $p = Join-Path $bin $f
+    [IO.File]::WriteAllText($p, ([IO.File]::ReadAllText($p) -replace "`r`n", "`n"))
+}
 # PowerShell et cmd
 Set-Content -Encoding ASCII (Join-Path $bin 'msp.cmd') '@powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0msp.ps1" %*'
 
@@ -48,4 +52,8 @@ $mv = Get-Command mullvad -ErrorAction SilentlyContinue
 if (-not $mv -and -not (Test-Path (Join-Path $env:ProgramFiles 'Mullvad VPN\resources\mullvad.exe'))) {
     Write-Host "[msp] ATTENTION : Mullvad VPN n'est pas installe (https://mullvad.net/download)." -ForegroundColor Yellow
 }
-Write-Host "[msp] installe ($ref). Essayez : msp status    Desinstaller : msp desinstaller"
+# le panneau suit l'appli Mullvad : lance au demarrage de la session
+$ui = Join-Path $bin 'msp-ui.ps1'
+Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'msp-ui' -Value "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ui`""
+Start-Process powershell.exe -WindowStyle Hidden -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ui`""
+Write-Host "[msp] installe ($ref). Panneau : ouvrez l'appli Mullvad, ou l'icone msp. Desinstaller : msp desinstaller"

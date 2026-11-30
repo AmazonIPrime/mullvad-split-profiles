@@ -1,84 +1,278 @@
 #!/usr/bin/env bash
-# msp : profils Mullvad par session (Linux).
+# msp : profils Mullvad par session (Linux, et moteur du tunnel strict sous WSL).
 #
-#   vpn    = le trafic passe obligatoirement par le tunnel Mullvad
-#   direct = le programme et ses enfants sortent hors du tunnel
-#
-# Sous Linux, Mullvad exclut des PROCESSUS (cgroup), pas des chemins :
-# `mullvad-exclude <commande>` suffit et les processus enfants heritent.
-# msp ajoute les garde-fous : le profil vpn refuse de lancer si Mullvad
-# est coupe ou si le shell courant est lui-meme exclu du tunnel.
+# Modes :
+#   vpn    : passe par l'appli Mullvad connectee (refus si coupee)
+#   direct : hors tunnel de l'appli (mullvad-exclude)
+#   tunnel : tunnel WireGuard Mullvad propre a msp, dans un namespace reseau
+#            isole. Tout passe par Mullvad ou rien ne sort. L'appli Mullvad
+#            peut rester deconnectee : le reste du systeme sort en direct.
 
 set -euo pipefail
 
+VERSION="2.0.0"
+RAW_BASE="https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles"
+API="https://api.mullvad.net"
+CHECK_URL="https://am.i.mullvad.net/json"
+NS="msp"
+IFACE="wgmsp"
+SYS_DIR="/etc/msp"
+TUN_CONF="$SYS_DIR/tunnel.conf"
+TUN_RESOLV="$SYS_DIR/resolv.conf"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/msp"
 CONF_FILE="$CONF_DIR/profils.conf"
-CHECK_URL="https://am.i.mullvad.net/json"
-MSP_VERSION="1.0.0"
-RAW_BASE="https://raw.githubusercontent.com/AmazonIPrime/mullvad-split-profiles"
 
-info()  { printf '\033[36m[msp] %s\033[0m\n' "$*" >&2; }
-warn()  { printf '\033[33m[msp] ATTENTION : %s\033[0m\n' "$*" >&2; }
-die()   { printf '\033[31m[msp] ERREUR : %s\033[0m\n' "$*" >&2; exit 1; }
+info() { [ -n "${MSP_QUIET:-}" ] || printf '[msp] %s\n' "$*" >&2; }
+warn() { printf '[msp] ATTENTION : %s\n' "$*" >&2; }
+die()  { printf '[msp] ERREUR : %s\n' "$*" >&2; exit 1; }
+has()  { command -v "$1" >/dev/null 2>&1; }
 
-need_mullvad() {
-    command -v mullvad >/dev/null 2>&1 || die "CLI mullvad introuvable. Installez Mullvad VPN (https://mullvad.net)."
-}
+# ------------------------------------------------------------------ profils
 
 init_config() {
     [ -f "$CONF_FILE" ] && return
     mkdir -p "$CONF_DIR"
     cat >"$CONF_FILE" <<'EOF'
 # msp : un profil par ligne, "nom = mode"
-# mode vpn    : trafic force dans le tunnel Mullvad (refuse de lancer si Mullvad est coupe)
-# mode direct : programme et enfants exclus du tunnel
-vpn = vpn
+# vpn    : via l'appli Mullvad connectee
+# direct : hors tunnel
+# tunnel : tunnel msp isole, tout passe par Mullvad ou rien ne sort
 direct = direct
+vpn = vpn
+strict = tunnel
 EOF
 }
 
-profils() {   # affiche "nom mode" par ligne
+profils() {
     init_config
-    sed -nE 's/^[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(vpn|direct)[[:space:]]*$/\1 \2/p' "$CONF_FILE"
+    sed -nE 's/^[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(vpn|direct|tunnel)[[:space:]]*$/\1 \2/p' "$CONF_FILE"
 }
 
 mode_of() {
     local m
     m=$(profils | awk -v p="$1" '$1==p {print $2}')
-    [ -n "$m" ] || die "profil inconnu : '$1'. Profils : $(profils | awk '{print $1}' | paste -sd, -) (fichier : $CONF_FILE)"
+    if [ -z "$m" ]; then
+        case "$1" in vpn|direct|tunnel) m="$1" ;; strict) m=tunnel ;; esac
+    fi
+    [ -n "$m" ] || die "profil inconnu : '$1'. Profils : $(profils | awk '{print $1}' | paste -sd, -)"
     echo "$m"
 }
 
-tunnel_state() {
-    need_mullvad
+# ------------------------------------------------------------------ appli Mullvad
+
+app_state() {
+    has mullvad || { echo absente; return; }
     local s
-    if s=$(mullvad status --json 2>/dev/null) && [ -n "$s" ]; then
-        echo "$s" | sed -nE 's/.*"state"[[:space:]]*:[[:space:]]*"([a-z_]+)".*/\1/p' | head -n1
-    else
-        mullvad status | head -n1 | awk '{print tolower($1)}'
-    fi
+    s=$(mullvad status --json 2>/dev/null | sed -nE 's/.*"state"[[:space:]]*:[[:space:]]*"([a-z_]+)".*/\1/p' | head -n1)
+    [ -n "$s" ] || s=$(mullvad status 2>/dev/null | head -n1 | awk '{print tolower($1)}')
+    echo "${s:-inconnu}"
 }
 
-self_excluded() {   # le shell courant est-il deja hors tunnel ?
-    grep -q 'mullvad-exclusions' /proc/self/cgroup 2>/dev/null
-}
+self_excluded() { grep -q 'mullvad-exclusions' /proc/self/cgroup 2>/dev/null; }
 
-assert_vpn() {
+assert_app_vpn() {
     local connect="$1" st
-    st=$(tunnel_state)
-    if [ "$st" != "connected" ] && [ "$connect" = 1 ]; then
-        info "Mullvad est '$st', connexion..."
+    has mullvad || die "appli Mullvad absente : utilisez un profil en mode tunnel."
+    st=$(app_state)
+    if [ "$st" != connected ] && [ "$connect" = 1 ]; then
+        info "connexion de l'appli Mullvad..."
         mullvad connect --wait >/dev/null
-        st=$(tunnel_state)
+        st=$(app_state)
     fi
-    [ "$st" = "connected" ] || die "Mullvad n'est pas connecte (etat : $st). Lancez 'mullvad connect' ou ajoutez --connecter. Rien n'est lance pour eviter une fuite hors VPN."
-    self_excluded && die "ce terminal est lui-meme exclu du tunnel (lance via mullvad-exclude ou depuis un profil direct). Ouvrez un autre terminal."
+    [ "$st" = connected ] || die "l'appli Mullvad n'est pas connectee (etat : $st). 'mullvad connect', --connecter, ou un profil en mode tunnel."
+    self_excluded && die "ce terminal est exclu du tunnel de l'appli. Ouvrez un autre terminal."
     return 0
 }
 
-need_exclude() {
-    command -v mullvad-exclude >/dev/null 2>&1 || die "mullvad-exclude introuvable (fourni avec le paquet Mullvad VPN)."
+# ------------------------------------------------------------------ JSON minimal
+
+jget() {   # jget <cle> : premiere valeur de "cle" dans stdin
+    sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"?([^\",}]*)\"?.*/\1/p" | head -n1
 }
+
+# ------------------------------------------------------------------ API Mullvad
+
+get_account() {
+    local acc=""
+    if has mullvad; then
+        acc=$(mullvad account get 2>/dev/null | sed -nE 's/.*Mullvad account:[[:space:]]*([0-9 ]+).*/\1/p' | tr -d ' ')
+    fi
+    if [ -z "$acc" ]; then
+        if [ -t 0 ]; then
+            read -rsp "Numero de compte Mullvad (non enregistre) : " acc </dev/tty; echo >&2
+        else
+            read -r acc || true
+        fi
+    fi
+    acc=$(printf '%s' "$acc" | tr -dc '0-9')
+    [ ${#acc} -ge 12 ] || die "numero de compte Mullvad invalide."
+    printf '%s' "$acc"
+}
+
+api_token() {
+    local t
+    t=$(curl -fsS -X POST "$API/auth/v1/token" -H 'Content-Type: application/json' \
+        -d "{\"account_number\":\"$1\"}" | tr ',' '\n' | jget access_token) || true
+    [ -n "$t" ] || die "authentification Mullvad refusee (compte invalide ou expire ?)."
+    printf '%s' "$t"
+}
+
+# ------------------------------------------------------------------ relais
+
+pick_relay() {   # pick_relay [filtre] -> "hostname ip pubkey"
+    local filter="${1:-}" list country
+    list=$(curl -fsS "$API/public/relays/wireguard/v2") || die "liste des relais Mullvad injoignable."
+    if [ -z "$filter" ]; then
+        # par defaut : un relais dans le pays de l'IP actuelle
+        country=$(curl -fsS --max-time 10 "$CHECK_URL" 2>/dev/null | jget country || true)
+        if [ -n "$country" ]; then
+            filter=$(printf '%s' "$list" | tr '}' '\n' | grep -F "\"country\":\"$country\"" \
+                     | sed -nE 's/.*"([a-z]{2})-[a-z]{3}":\{.*/\1/p' | head -n1)
+        fi
+    fi
+    printf '%s' "$list" | tr '{' '\n' | grep '"hostname"' | grep '"active":true' \
+        | grep -E "\"hostname\":\"${filter}" \
+        | sed -nE 's/.*"hostname":"([^"]+)".*"ipv4_addr_in":"([^"]+)".*"public_key":"([^"]+)".*/\1 \2 \3/p' \
+        | shuf -n1
+}
+
+# ------------------------------------------------------------------ tunnel strict
+
+need_root() {
+    [ "$(id -u)" = 0 ] && return
+    has sudo || die "droits root requis (sudo absent)."
+    exec sudo -E MSP_USER="${MSP_USER:-$(id -un)}" "$0" "$@"
+}
+
+need_wg() {
+    has wg && has ip && return
+    info "installation de wireguard-tools..."
+    if   has apt-get; then DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq wireguard-tools iproute2 curl >/dev/null
+    elif has dnf;     then dnf install -y -q wireguard-tools iproute curl
+    elif has pacman;  then pacman -Sy --noconfirm --needed wireguard-tools iproute2 curl >/dev/null
+    elif has zypper;  then zypper -q install -y wireguard-tools iproute2 curl
+    elif has apk;     then apk add -q wireguard-tools iproute2 curl
+    fi
+    has wg || die "installez wireguard-tools."
+}
+
+tun_get() { sed -nE "s/^$1=(.*)$/\1/p" "$TUN_CONF" 2>/dev/null | head -n1; }
+
+tunnel_register() {
+    local acc tok priv pub resp id name addr
+    acc=$(get_account)
+    tok=$(api_token "$acc")
+    priv=$(wg genkey); pub=$(printf '%s' "$priv" | wg pubkey)
+    resp=$(curl -fsS -X POST "$API/accounts/v1/devices" -H "Authorization: Bearer $tok" \
+           -H 'Content-Type: application/json' -d "{\"pubkey\":\"$pub\",\"hijack_dns\":false}") \
+        || die "creation de l'appareil refusee (limite de 5 appareils atteinte ?)."
+    id=$(printf '%s' "$resp" | tr ',' '\n' | jget id)
+    name=$(printf '%s' "$resp" | tr ',' '\n' | jget name)
+    addr=$(printf '%s' "$resp" | tr ',' '\n' | jget ipv4_address)
+    [ -n "$addr" ] || die "reponse Mullvad inattendue."
+    mkdir -p "$SYS_DIR"; chmod 755 "$SYS_DIR"
+    (umask 077; printf 'PrivateKey=%s\nAddress=%s\nDeviceId=%s\nDeviceName=%s\n' "$priv" "$addr" "$id" "$name" >"$TUN_CONF")
+    chmod 600 "$TUN_CONF"
+    info "appareil Mullvad cree : $name"
+}
+
+tunnel_is_up() { ip netns list 2>/dev/null | grep -qE "^$NS( |$)"; }
+
+tunnel_healthy() {
+    tunnel_is_up && ip -n "$NS" route show default 2>/dev/null | grep -q "$IFACE"         && ip netns exec "$NS" ping -c1 -W3 10.64.0.1 >/dev/null 2>&1
+}
+
+tunnel_on() {
+    local filter="${1:-}" relay host ep pk dev mtu
+    need_wg
+    [ -f "$TUN_CONF" ] || tunnel_register
+    [ -n "$filter" ] || filter=$(tun_get Filter)
+    relay=$(pick_relay "$filter")
+    [ -n "$relay" ] || die "aucun relais Mullvad actif pour '$filter'."
+    read -r host ep pk <<<"$relay"
+
+    if tunnel_is_up; then ip netns del "$NS"; fi
+    dev=$(ip route show default | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    mtu=$(( $(cat "/sys/class/net/${dev:-eth0}/mtu" 2>/dev/null || echo 1500) - 80 ))
+    [ "$mtu" -le 1420 ] || mtu=1420
+
+    ip netns add "$NS"
+    ip link add "$IFACE" type wireguard
+    wg set "$IFACE" private-key <(tun_get PrivateKey) peer "$pk" endpoint "$ep:51820" allowed-ips 0.0.0.0/0
+    ip link set "$IFACE" netns "$NS"
+    ip -n "$NS" addr add "$(tun_get Address)" dev "$IFACE"
+    ip -n "$NS" link set lo up
+    ip -n "$NS" link set "$IFACE" mtu "$mtu" up
+    ip -n "$NS" route add default dev "$IFACE"
+    echo "nameserver 10.64.0.1" >"$TUN_RESOLV"; chmod 644 "$TUN_RESOLV"
+    sed -i '/^Filter=/d;/^Relay=/d' "$TUN_CONF"
+    printf 'Filter=%s\nRelay=%s\n' "$filter" "$host" >>"$TUN_CONF"
+
+    # une cle neuve met quelques secondes a arriver sur les relais
+    local i hs
+    for i in $(seq 1 30); do
+        ip netns exec "$NS" ping -c1 -W1 10.64.0.1 >/dev/null 2>&1 && break
+        [ "$i" = 3 ] && info "attente de la poignee de main WireGuard..."
+    done
+    hs=$(ip netns exec "$NS" wg show "$IFACE" latest-handshakes | awk '{print $2}')
+    [ "${hs:-0}" != 0 ] || die "pas de poignee de main avec $host. 'msp tunnel on' pour reessayer."
+    info "tunnel actif : $host (mtu $mtu)"
+}
+
+tunnel_off() {
+    if tunnel_is_up; then ip netns del "$NS"; fi
+    info "tunnel coupe."
+}
+
+tunnel_forget() {
+    if tunnel_is_up; then ip netns del "$NS"; fi
+    [ -f "$TUN_CONF" ] || return 0
+    local id acc tok
+    id=$(tun_get DeviceId)
+    if [ -n "$id" ]; then
+        acc=$(get_account); tok=$(api_token "$acc")
+        if curl -fsS -X DELETE "$API/accounts/v1/devices/$id" -H "Authorization: Bearer $tok" >/dev/null; then
+            info "appareil Mullvad supprime : $(tun_get DeviceName)"
+        else
+            warn "suppression de l'appareil impossible, a faire sur mullvad.net."
+        fi
+    fi
+    rm -f "$TUN_CONF" "$TUN_RESOLV"
+}
+
+ns_exec() {   # ns_exec <commande...> : dans le namespace, DNS Mullvad, en tant que MSP_USER
+    local user="${MSP_USER:-${SUDO_USER:-root}}" home
+    home=$(getent passwd "$user" | cut -d: -f6)
+    ip netns exec "$NS" unshare -m --propagation private \
+        env MSP_TUN_RESOLV="$TUN_RESOLV" MSP_TUN_USER="$user" MSP_TUN_HOME="${home:-/root}" sh -c '
+            mount --bind "$MSP_TUN_RESOLV" "$(readlink -f /etc/resolv.conf)" 2>/dev/null \
+              || mount --bind "$MSP_TUN_RESOLV" /etc/resolv.conf
+            if [ "$MSP_TUN_USER" = root ]; then exec "$@"; fi
+            exec runuser -u "$MSP_TUN_USER" -- env HOME="$MSP_TUN_HOME" USER="$MSP_TUN_USER" LOGNAME="$MSP_TUN_USER" "$@"' sh "$@"
+}
+
+tunnel_status() {
+    if tunnel_is_up; then
+        echo "tunnel : actif${1:+ ($(tun_get Relay))}"
+    elif [ -f "$TUN_CONF" ] || [ -n "${1:-}" ]; then
+        echo "tunnel : coupe"
+    else
+        echo "tunnel : coupe"
+    fi
+}
+
+cmd_tunnel() {
+    local sub="${1:-status}"; [ $# -gt 0 ] && shift
+    case "$sub" in
+        on|activer)    need_root tunnel "$sub" "$@"; tunnel_on "${1:-}" ;;
+        off|couper)    need_root tunnel "$sub" "$@"; tunnel_off ;;
+        oublier)       need_root tunnel "$sub" "$@"; tunnel_forget ;;
+        status|etat)   if [ "$(id -u)" = 0 ]; then tunnel_status x; else tunnel_status; fi ;;
+        *) die "usage : msp tunnel on [relais] | off | status | oublier" ;;
+    esac
+}
+
+# ------------------------------------------------------------------ run / exec
 
 cmd_run() {
     [ $# -ge 1 ] || die "usage : msp run <profil> [--connecter] [-- commande args]"
@@ -87,46 +281,72 @@ cmd_run() {
     mode=$(mode_of "$profil")
     if [ "${1:-}" = "--connecter" ]; then connect=1; shift; fi
     if [ "${1:-}" = "--" ]; then shift; fi
-    [ $# -ge 1 ] || set -- claude
-    command -v "$1" >/dev/null 2>&1 || die "commande introuvable : $1"
-
-    export MSP_PROFIL="$profil" MSP_MODE="$mode"
-    printf '\033]0;[%s] %s\007' "$profil" "$1" >&2 || true
-
-    if [ "$mode" = vpn ]; then
-        assert_vpn "$connect"
-        info "profil '$profil' (vpn) -> $*"
-        exec "$@"
-    else
-        need_exclude
-        info "profil '$profil' (direct) -> $*"
-        exec mullvad-exclude "$@"
+    if [ $# -eq 0 ]; then
+        if [ "$mode" = tunnel ]; then
+            local sh_user
+            sh_user=$(getent passwd "${MSP_USER:-${SUDO_USER:-$(id -un)}}" | cut -d: -f7)
+            set -- "${sh_user:-/bin/bash}" -l
+        else
+            set -- claude
+        fi
     fi
+    export MSP_PROFIL="$profil" MSP_MODE="$mode"
+
+    case "$mode" in
+        vpn)
+            assert_app_vpn "$connect"
+            info "profil '$profil' (vpn) : $*"
+            exec "$@" ;;
+        direct)
+            if has mullvad-exclude && [ "$(app_state)" = connected ]; then
+                info "profil '$profil' (direct) : $*"
+                exec mullvad-exclude "$@"
+            fi
+            info "profil '$profil' (direct) : $*"
+            exec "$@" ;;
+        tunnel)
+            need_root run "$profil" -- "$@"
+            if ! tunnel_healthy; then
+                [ -f "$TUN_CONF" ] && info "tunnel absent ou casse, reconstruction..."
+                tunnel_on ""
+            fi
+            info "profil '$profil' (tunnel $(tun_get Relay)) : $*"
+            if [ -t 1 ]; then printf '\033]0;[%s] Mullvad strict\007' "$profil"; fi
+            ns_exec env MSP_PROFIL="$profil" MSP_MODE=tunnel "$@" ;;
+    esac
+}
+
+# ------------------------------------------------------------------ check / status
+
+egress() {   # egress <mode> -> json
+    case "$1" in
+        tunnel) tunnel_is_up || return 0; ns_exec curl -s --max-time 15 "$CHECK_URL" || true ;;
+        direct) if has mullvad-exclude && [ "$(app_state)" = connected ]; then
+                    mullvad-exclude sh -c "curl -s --max-time 15 '$CHECK_URL'" || true
+                else curl -s --max-time 15 "$CHECK_URL" || true; fi ;;
+        *)      sh -c "curl -s --max-time 15 '$CHECK_URL'" || true ;;
+    esac
 }
 
 check_one() {
-    local profil="$1" mode out ip city country exit_ip via
+    local profil="$1" mode out ip city exit_ip via
     mode=$(mode_of "$profil")
-    command -v curl >/dev/null 2>&1 || die "curl est requis pour msp check"
-    # sh -c : on verifie aussi que les processus enfants suivent le profil
-    if [ "$mode" = direct ]; then
-        need_exclude
-        out=$(mullvad-exclude sh -c "curl -s --max-time 15 '$CHECK_URL'") || true
-    else
-        self_excluded && warn "ce terminal est exclu du tunnel, le test vpn sera faux."
-        out=$(sh -c "curl -s --max-time 15 '$CHECK_URL'") || true
+    if [ "$mode" = tunnel ] && [ "$(id -u)" != 0 ]; then
+        if has sudo; then sudo -E "$0" check "$profil"; return; fi
+        printf '%-10s %-7s root requis\n' "$profil" "$mode"; return 0
     fi
-    [ -n "$out" ] || die "pas de reponse de $CHECK_URL"
-    j() { echo "$out" | sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"?([^\",}]*)\"?.*/\1/p" | head -n1; }
-    ip=$(j ip); city=$(j city); country=$(j country); exit_ip=$(j mullvad_exit_ip)
-    if [ "$exit_ip" = true ]; then via=MULLVAD; else via="HORS MULLVAD"; fi
-    printf '%-10s %-7s sortie %-15s %s, %s  => %s\n' "$profil" "$mode" "$ip" "$city" "$country" "$via"
-    if { [ "$mode" = vpn ] && [ "$exit_ip" != true ]; } || { [ "$mode" = direct ] && [ "$exit_ip" = true ]; }; then
-        warn "le profil '$profil' ne sort PAS comme attendu."
+    out=$(egress "$mode")
+    if [ -z "$out" ]; then
+        printf '%-10s %-7s aucune sortie\n' "$profil" "$mode"
+        [ "$mode" = tunnel ] && return 0
         return 2
     fi
-    if [ "$mode" = direct ] && [ "$(tunnel_state)" != connected ]; then
-        info "Mullvad est coupe : tout sort en direct, test non significatif."
+    ip=$(echo "$out" | jget ip); city=$(echo "$out" | jget city); exit_ip=$(echo "$out" | jget mullvad_exit_ip)
+    if [ "$exit_ip" = true ]; then via=MULLVAD; else via="HORS MULLVAD"; fi
+    printf '%-10s %-7s %-15s %-12s %s\n' "$profil" "$mode" "$ip" "$city" "$via"
+    if [ "$mode" = vpn ] && [ "$(app_state)" != connected ]; then return 0; fi
+    if { [ "$mode" != direct ] && [ "$exit_ip" != true ]; } || { [ "$mode" = direct ] && [ "$exit_ip" = true ]; }; then
+        warn "le profil '$profil' ne sort pas comme attendu."; return 2
     fi
 }
 
@@ -138,55 +358,58 @@ cmd_check() {
 }
 
 cmd_status() {
-    echo "Mullvad      : $(tunnel_state)"
-    echo "Split tunnel : $(command -v mullvad-exclude >/dev/null 2>&1 && echo 'mullvad-exclude disponible' || echo 'mullvad-exclude ABSENT')"
-    self_excluded && echo "Ce terminal  : EXCLU du tunnel" || echo "Ce terminal  : dans le tunnel (si Mullvad connecte)"
-    echo "Session      : ${MSP_PROFIL:-lancee hors msp}${MSP_MODE:+ ($MSP_MODE)}"
-    echo "Profils      : ($CONF_FILE)"
+    echo "appli Mullvad : $(app_state)"
+    if [ "$(id -u)" = 0 ]; then tunnel_status x; else tunnel_status; fi
+    echo "session : ${MSP_PROFIL:-hors msp}${MSP_MODE:+ ($MSP_MODE)}"
+    if self_excluded; then echo "ce terminal : exclu du tunnel de l'appli"; fi
+    echo "profils ($CONF_FILE) :"
     profils | awk '{printf "  %-12s %s\n", $1, $2}'
 }
 
+# ------------------------------------------------------------------ maintenance
+
 cmd_maj() {
     local ref="${MSP_REF:-main}"
-    info "mise a jour depuis $RAW_BASE/$ref ..."
-    if command -v curl >/dev/null 2>&1; then curl -fsSL "$RAW_BASE/$ref/install.sh" | MSP_REF="$ref" sh
-    else wget -qO- "$RAW_BASE/$ref/install.sh" | MSP_REF="$ref" sh; fi
+    info "mise a jour depuis $RAW_BASE/$ref"
+    curl -fsSL "$RAW_BASE/$ref/install.sh" | MSP_REF="$ref" sh
 }
 
 cmd_desinstaller() {
+    if [ -f "$TUN_CONF" ] || tunnel_is_up; then
+        if [ "$(id -u)" = 0 ]; then tunnel_forget
+        elif has sudo; then sudo -E "$0" tunnel oublier; fi
+    fi
     rm -rf "$CONF_DIR" "$HOME/.claude/skills/msp"
-    rm -f "$HOME/.local/bin/msp" "$0"
-    info "msp desinstalle (script, skill et profils retires). Mullvad lui-meme n'est pas touche."
+    rm -f "$HOME/.local/bin/msp"
+    info "msp desinstalle. L'appli Mullvad n'est pas touchee."
 }
 
 aide() {
     cat <<EOF
-msp : profils Mullvad par session
+msp $VERSION
 
-  msp run <profil> [--connecter] [-- commande args...]   lance (defaut : claude)
-  msp exec <profil> -- commande args                    commande ponctuelle (identique a run)
-  msp check [profil]      IP de sortie vue depuis le profil (tous si vide)
-  msp status              etat Mullvad et profils
-  msp list                profils definis
-  msp config              ouvre $CONF_FILE
-  msp maj                 met a jour msp depuis GitHub
-  msp desinstaller        retire msp, son skill et ses profils
-  msp version
+  msp run  <profil> [--connecter] [-- commande]   lance (defaut : claude ; tunnel : shell)
+  msp exec <profil> -- commande                   idem, commande ponctuelle
+  msp tunnel on [relais] | off | status | oublier
+  msp check [profil]    IP de sortie
+  msp status
+  msp list | config | maj | desinstaller | version
 
-Modes : vpn = force dans le tunnel (refuse si Mullvad est coupe)
-        direct = programme et enfants hors du tunnel (mullvad-exclude)
+Modes : vpn (appli Mullvad), direct (hors tunnel), tunnel (isole, msp)
+Relais : fr, fr-par, se-got-wg-001...
 EOF
 }
 
 verb="${1:-aide}"; [ $# -gt 0 ] && shift
 case "$verb" in
-    run|exec) cmd_run "$@" ;;
-    check)  cmd_check "$@" ;;
-    status) cmd_status ;;
-    list)   profils | awk '{printf "%-12s %s\n", $1, $2}' ;;
-    config) init_config; "${EDITOR:-nano}" "$CONF_FILE" ;;
-    maj)    cmd_maj ;;
+    run|exec)     cmd_run "$@" ;;
+    tunnel)       cmd_tunnel "$@" ;;
+    check)        cmd_check "$@" ;;
+    status)       cmd_status ;;
+    list)         profils | awk '{printf "%-12s %s\n", $1, $2}' ;;
+    config)       init_config; "${EDITOR:-nano}" "$CONF_FILE" ;;
+    maj)          cmd_maj ;;
     desinstaller) cmd_desinstaller ;;
-    version) echo "msp $MSP_VERSION" ;;
-    *)      aide ;;
+    version)      echo "msp $VERSION" ;;
+    *)            aide ;;
 esac
