@@ -31,9 +31,11 @@ $CheckUrl   = 'https://am.i.mullvad.net/json'
 
 # ---------------------------------------------------------------- utilitaires
 
-function Write-Info([string]$m)   { Write-Host "[msp] $m" -ForegroundColor Cyan }
-function Write-Warn2([string]$m)  { Write-Host "[msp] ATTENTION : $m" -ForegroundColor Yellow }
-function Stop-Msp([string]$m)     { Write-Host "[msp] ERREUR : $m" -ForegroundColor Red; exit 1 }
+# messages sur stderr : stdout reste propre pour la sortie des commandes lancees
+function Write-Err([string]$m)    { [Console]::Error.WriteLine($m) }
+function Write-Info([string]$m)   { if (-not $env:MSP_QUIET) { Write-Err "[msp] $m" } }
+function Write-Warn2([string]$m)  { Write-Err "[msp] ATTENTION : $m" }
+function Stop-Msp([string]$m)     { Write-Err "[msp] ERREUR : $m"; exit 1 }
 
 function Get-MullvadExe {
     $c = Get-Command mullvad -ErrorAction SilentlyContinue
@@ -197,41 +199,24 @@ function Get-ForeignExclusions {
     return @(Get-Exclusions | Where-Object { -not ([IO.Path]::GetFullPath($_)).StartsWith($root, [StringComparison]::OrdinalIgnoreCase) })
 }
 
-function Assert-Vpn([switch]$Connect) {
+function Assert-Connected([bool]$Connect) {
     $state = Get-TunnelState
+    if ($state -ne 'connected' -and $Connect) {
+        Write-Info "Mullvad est '$state', connexion..."
+        Invoke-Mullvad connect --wait | Out-Null
+        $state = Get-TunnelState
+    }
     if ($state -ne 'connected') {
-        if ($Connect) {
-            Write-Info "Mullvad est '$state', connexion..."
-            Invoke-Mullvad connect --wait | Out-Null
-            $state = Get-TunnelState
-        }
-        if ($state -ne 'connected') {
-            Stop-Msp "Mullvad n'est pas connecte (etat : $state). Lancez 'mullvad connect' ou ajoutez --connecter. Rien n'est lance pour eviter une fuite hors VPN."
-        }
+        Stop-Msp "Mullvad n'est pas connecte (etat : $state). Lancez 'mullvad connect' ou ajoutez --connecter. Rien n'est lance pour eviter une fuite hors VPN."
     }
     $foreign = Get-ForeignExclusions
     if ($foreign.Count) {
-        Write-Warn2 "ces programmes sont exclus du tunnel pour TOUT le poste. Lances depuis la session vpn, ils sortiront quand meme hors VPN :"
-        $foreign | ForEach-Object { Write-Host "         $_" -ForegroundColor Yellow }
-        Write-Host  "         -> 'msp nettoyer' pour les retirer (demande confirmation)." -ForegroundColor Yellow
+        Write-Warn2 "programmes exclus du tunnel pour TOUT le poste (ils sortent hors VPN meme depuis un profil vpn) : $($foreign -join ' ; '). 'msp nettoyer' pour les retirer."
     }
 }
 
-# ---------------------------------------------------------------- commandes
-
-function Invoke-Run([string]$profil, [string[]]$rest) {
-    $mode    = Get-Mode $profil
-    $connect = $false
-    if ($rest.Count -and $rest[0] -eq '--connecter') { $connect = $true; $rest = @($rest | Select-Object -Skip 1) }
-    if ($rest.Count -and $rest[0] -eq '--') { $rest = @($rest | Select-Object -Skip 1) }
-    if (-not $rest.Count) { $rest = @('claude') }
-
-    if ($mode -eq 'vpn') { if ($connect) { Assert-Vpn -Connect } else { Assert-Vpn } }
-
-    $t   = Resolve-Target $rest[0]
-    $exe = Sync-ProfileExe $profil $t.Exe
-    $arg = @($t.Prefix) + @($rest | Select-Object -Skip 1)
-
+# Met l'exe dans l'etat voulu par le profil (exclu ou non du tunnel).
+function Set-ExeMode([string]$exe, [string]$mode) {
     if ($mode -eq 'vpn') {
         if (Test-IsExcluded $exe) { Invoke-Mullvad split-tunnel app remove $exe | Out-Null }
     } else {
@@ -239,55 +224,133 @@ function Invoke-Run([string]$profil, [string[]]$rest) {
         if (-not (Test-IsExcluded $exe)) { Invoke-Mullvad split-tunnel app add $exe | Out-Null }
         if (-not (Test-IsExcluded $exe)) { Stop-Msp "Mullvad a refuse d'exclure $exe" }
     }
+}
 
+# cmd.exe propre au profil : lanceur des commandes ponctuelles et du test de
+# sortie (les processus enfants heritent du profil).
+function Get-ProfileShell([string]$profil, [string]$mode) {
+    $cmd = Sync-ProfileExe $profil (Join-Path $env:SystemRoot 'System32\cmd.exe')
+    Set-ExeMode $cmd $mode
+    return $cmd
+}
+
+function Get-Egress([string]$shell) {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $raw  = & $shell /d /c "`"$curl`" -s --max-time 15 $CheckUrl"
+    try { return (($raw -join '') | ConvertFrom-Json) } catch { return $null }
+}
+
+# Verifie depuis l'arbre de processus courant que le profil vpn sort bien par
+# Mullvad. Attrape le cas ou msp est lance depuis une session 'direct'.
+function Assert-VpnEgress([string]$profil) {
+    if ($env:MSP_SKIP_EGRESS) { return }
+    $j = Get-Egress (Get-ProfileShell $profil 'vpn')
+    if (-not $j) { Stop-Msp "impossible de verifier la sortie ($CheckUrl injoignable). Rien n'est lance." }
+    if (-not $j.mullvad_exit_ip) {
+        Stop-Msp "la sortie n'est PAS Mullvad ($($j.ip)). Ce terminal est probablement lance depuis une session 'direct' (ses enfants restent hors tunnel). Ouvrez un terminal normal. Rien n'est lance."
+    }
+}
+
+function Split-Opts([string[]]$rest) {
+    $o = @{ Connect = $false; Cmd = @() }
+    $i = 0
+    while ($i -lt $rest.Count) {
+        if ($rest[$i] -eq '--connecter') { $o.Connect = $true; $i++; continue }
+        if ($rest[$i] -eq '--') { $i++ }
+        break
+    }
+    if ($i -lt $rest.Count) { $o.Cmd = @($rest[$i..($rest.Count - 1)]) }
+    return $o
+}
+
+function Set-ProfileEnv([string]$profil, [string]$mode) {
     $env:MSP_PROFIL = $profil
     $env:MSP_MODE   = $mode
-    try { $Host.UI.RawUI.WindowTitle = "[$profil] $($rest[0])" } catch { }
+}
+
+# ---------------------------------------------------------------- commandes
+
+# run : programme de longue duree (claude par defaut) avec sa propre copie d'exe.
+function Invoke-Run([string]$profil, [string[]]$rest) {
+    $mode = Get-Mode $profil
+    $o    = Split-Opts $rest
+    $cmd  = if ($o.Cmd.Count) { $o.Cmd } else { @('claude') }
+
+    if ($mode -eq 'vpn') { Assert-Connected $o.Connect; Assert-VpnEgress $profil }
+
+    $t   = Resolve-Target $cmd[0]
+    $exe = Sync-ProfileExe $profil $t.Exe
+    $arg = @($t.Prefix) + @($cmd | Select-Object -Skip 1)
+    Set-ExeMode $exe $mode
+
+    Set-ProfileEnv $profil $mode
+    try { $Host.UI.RawUI.WindowTitle = "[$profil] $($cmd[0])" } catch { }
     Write-Info "profil '$profil' ($mode) -> $exe"
     & $exe @arg
     exit $LASTEXITCODE
 }
 
+function ConvertTo-CmdArg([string]$a) {
+    if ($a -eq '') { return '""' }
+    if ($a -notmatch '[\s"&|<>^()%!,;=]') { return $a }
+    return '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
+# exec : commande ponctuelle (git, curl, python, npm...) lancee par le cmd.exe du
+# profil. Marche pour tout programme, y compris ceux qui ne sont pas des .exe
+# autonomes. Stdin/stdout/stderr et code de sortie transmis tels quels.
+function Invoke-Exec([string]$profil, [string[]]$rest) {
+    $mode = Get-Mode $profil
+    $o    = Split-Opts $rest
+    if (-not $o.Cmd.Count) { Stop-Msp 'usage : msp exec <profil> [--connecter] -- commande args' }
+
+    if ($mode -eq 'vpn') { Assert-Connected $o.Connect; Assert-VpnEgress $profil }
+    $shell = Get-ProfileShell $profil $mode
+
+    Set-ProfileEnv $profil $mode
+    $line = ($o.Cmd | ForEach-Object { ConvertTo-CmdArg "$_" }) -join ' '
+    Write-Info "profil '$profil' ($mode) -> $line"
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName        = $shell
+    $psi.Arguments       = '/d /s /c "' + $line + '"'
+    $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.WaitForExit()
+    exit $p.ExitCode
+}
+
 function Invoke-Check([string]$profil) {
     $mode = Get-Mode $profil
-    # curl.exe du systeme, copie dans le profil, et lance via un cmd.exe du profil :
-    # on verifie a la fois l'exclusion par chemin et l'heritage par les processus enfants.
-    $cmd = Sync-ProfileExe $profil (Join-Path $env:SystemRoot 'System32\cmd.exe')
-    if ($mode -eq 'direct') {
-        if (-not (Get-SplitTunnelOn)) { Invoke-Mullvad split-tunnel set on | Out-Null }
-        if (-not (Test-IsExcluded $cmd)) { Invoke-Mullvad split-tunnel app add $cmd | Out-Null }
-    } elseif (Test-IsExcluded $cmd) { Invoke-Mullvad split-tunnel app remove $cmd | Out-Null }
-
-    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-    $raw  = & $cmd /d /c "`"$curl`" -s --max-time 15 $CheckUrl"
-    try { $j = ($raw -join '') | ConvertFrom-Json } catch { Stop-Msp "pas de reponse de $CheckUrl : $raw" }
+    $j = Get-Egress (Get-ProfileShell $profil $mode)
+    if (-not $j) { Stop-Msp "pas de reponse de $CheckUrl" }
     $via = if ($j.mullvad_exit_ip) { 'MULLVAD' } else { 'HORS MULLVAD' }
-    Write-Host ("{0,-10} {1,-7} sortie {2,-15} {3}, {4}  => {5}" -f $profil, $mode, $j.ip, $j.city, $j.country, $via)
+    [Console]::Out.WriteLine(("{0,-10} {1,-7} sortie {2,-15} {3}, {4}  => {5}" -f $profil, $mode, $j.ip, $j.city, $j.country, $via))
     $ok = ($mode -eq 'vpn' -and $j.mullvad_exit_ip) -or ($mode -eq 'direct' -and -not $j.mullvad_exit_ip)
-    if (-not $ok) {
-        if ($mode -eq 'direct' -and (Get-TunnelState) -ne 'connected') { Write-Info "Mullvad est coupe : tout sort en direct, test non significatif." }
-        else { Write-Warn2 "le profil '$profil' ne sort PAS comme attendu." ; exit 2 }
-    }
+    if ($mode -eq 'direct' -and (Get-TunnelState) -ne 'connected') { Write-Info "Mullvad est coupe : tout sort en direct, test non significatif." }
+    if (-not $ok) { Write-Warn2 "le profil '$profil' ne sort PAS comme attendu." }
+    return [bool]$ok
 }
 
 function Show-Status {
-    Write-Host "Mullvad      : $(Get-TunnelState)"
-    Write-Host "Split tunnel : $(if (Get-SplitTunnelOn) { 'actif' } else { 'inactif' })"
-    Write-Host "Profils      : ($ConfFile)"
+    "Mullvad      : $(Get-TunnelState)"
+    "Split tunnel : $(if (Get-SplitTunnelOn) { 'actif' } else { 'inactif' })"
+    "Session      : $(if ($env:MSP_PROFIL) { "$env:MSP_PROFIL ($env:MSP_MODE)" } else { 'lancee hors msp' })"
+    "Profils      : ($ConfFile)"
     $p = Get-Profils
-    foreach ($k in $p.Keys) { Write-Host ("  {0,-12} {1}" -f $k, $p[$k]) }
+    foreach ($k in $p.Keys) { "  {0,-12} {1}" -f $k, $p[$k] }
     $foreign = Get-ForeignExclusions
     if ($foreign.Count) {
-        Write-Host "Exclusions hors msp (valables pour tout le poste, y compris la session vpn) :" -ForegroundColor Yellow
-        $foreign | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+        "Exclusions hors msp (valables pour tout le poste, y compris les profils vpn) :"
+        $foreign | ForEach-Object { "  $_" }
     }
 }
 
-function Invoke-Nettoyer {
+function Invoke-Nettoyer([string[]]$rest) {
     $foreign = Get-ForeignExclusions
     if (-not $foreign.Count) { Write-Info "aucune exclusion hors msp."; return }
+    $all = $rest -contains '--oui'
     foreach ($e in $foreign) {
-        $r = Read-Host "Retirer '$e' des exclusions Mullvad ? (o/N)"
+        $r = if ($all) { 'o' } else { Read-Host "Retirer '$e' des exclusions Mullvad ? (o/N)" }
         if ($r -match '^[oOyY]') { Invoke-Mullvad split-tunnel app remove $e | Out-Null; Write-Info "retire : $e" }
     }
 }
@@ -308,31 +371,38 @@ function Show-Aide {
 @"
 msp : profils Mullvad par session
 
-  msp run <profil> [--connecter] [-- commande args...]   lance (defaut : claude)
-  msp check <profil>      IP de sortie vue depuis le profil
-  msp status              etat Mullvad, profils, exclusions qui fuient
+  msp run  <profil> [--connecter] [-- programme args]   session longue (defaut : claude)
+  msp exec <profil> [--connecter] -- commande args      commande ponctuelle (git, curl...)
+  msp check [profil]      IP de sortie vue depuis le profil (tous si vide)
+  msp status              etat Mullvad, profil de la session courante, fuites
   msp list                profils definis
-  msp nettoyer            retire (avec confirmation) les exclusions hors msp
+  msp nettoyer [--oui]    retire les exclusions Mullvad hors msp (confirmation sauf --oui)
   msp supprimer <profil>  retire les copies et exclusions d'un profil
   msp config              ouvre $ConfFile
 
-Modes : vpn = force dans le tunnel (refuse si Mullvad est coupe)
+Modes : vpn    = force dans le tunnel (refuse si Mullvad coupe ou si la sortie n'est pas Mullvad)
         direct = programme et enfants hors du tunnel
-"@ | Write-Host
+Variables posees dans la session : MSP_PROFIL, MSP_MODE.  MSP_QUIET=1 coupe les messages [msp].
+"@
 }
 
 # ---------------------------------------------------------------- entree
 
 $verb = if ($args.Count) { "$($args[0])" } else { 'aide' }
-$rest = @($args | Select-Object -Skip 1)
+$rest = @($args | Select-Object -Skip 1 | ForEach-Object { "$_" })
 switch ($verb) {
-    'run'       { if (-not $rest.Count) { Stop-Msp 'usage : msp run <profil> [-- commande]' }
-                  Invoke-Run "$($rest[0])" @($rest | Select-Object -Skip 1 | ForEach-Object { "$_" }) }
-    'check'     { if (-not $rest.Count) { foreach ($k in (Get-Profils).Keys) { Invoke-Check $k } } else { Invoke-Check "$($rest[0])" } }
+    'run'       { if (-not $rest.Count) { Stop-Msp 'usage : msp run <profil> [-- programme]' }
+                  Invoke-Run $rest[0] @($rest | Select-Object -Skip 1) }
+    'exec'      { if (-not $rest.Count) { Stop-Msp 'usage : msp exec <profil> -- commande' }
+                  Invoke-Exec $rest[0] @($rest | Select-Object -Skip 1) }
+    'check'     { $ok = $true
+                  $list = if ($rest.Count) { @($rest[0]) } else { @((Get-Profils).Keys) }
+                  foreach ($k in $list) { if (-not (Invoke-Check $k)) { $ok = $false } }
+                  if (-not $ok) { exit 2 } }
     'status'    { Show-Status }
-    'list'      { $p = Get-Profils; foreach ($k in $p.Keys) { Write-Host ("{0,-12} {1}" -f $k, $p[$k]) } }
-    'nettoyer'  { Invoke-Nettoyer }
-    'supprimer' { if (-not $rest.Count) { Stop-Msp 'usage : msp supprimer <profil>' }; Invoke-Supprimer "$($rest[0])" }
+    'list'      { $p = Get-Profils; foreach ($k in $p.Keys) { "{0,-12} {1}" -f $k, $p[$k] } }
+    'nettoyer'  { Invoke-Nettoyer $rest }
+    'supprimer' { if (-not $rest.Count) { Stop-Msp 'usage : msp supprimer <profil>' }; Invoke-Supprimer $rest[0] }
     'config'    { Initialize-Config; Start-Process notepad.exe $ConfFile }
     default     { Show-Aide }
 }

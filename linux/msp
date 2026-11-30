@@ -139,6 +139,7 @@ cmd_status() {
     echo "Mullvad      : $(tunnel_state)"
     echo "Split tunnel : $(command -v mullvad-exclude >/dev/null 2>&1 && echo 'mullvad-exclude disponible' || echo 'mullvad-exclude ABSENT')"
     self_excluded && echo "Ce terminal  : EXCLU du tunnel" || echo "Ce terminal  : dans le tunnel (si Mullvad connecte)"
+    echo "Session      : ${MSP_PROFIL:-lancee hors msp}${MSP_MODE:+ ($MSP_MODE)}"
     echo "Profils      : ($CONF_FILE)"
     profils | awk '{printf "  %-12s %s\n", $1, $2}'
 }
@@ -148,6 +149,7 @@ aide() {
 msp : profils Mullvad par session
 
   msp run <profil> [--connecter] [-- commande args...]   lance (defaut : claude)
+  msp exec <profil> -- commande args                    commande ponctuelle (identique a run)
   msp check [profil]      IP de sortie vue depuis le profil (tous si vide)
   msp status              etat Mullvad et profils
   msp list                profils definis
@@ -160,7 +162,7 @@ EOF
 
 verb="${1:-aide}"; [ $# -gt 0 ] && shift
 case "$verb" in
-    run)    cmd_run "$@" ;;
+    run|exec) cmd_run "$@" ;;
     check)  cmd_check "$@" ;;
     status) cmd_status ;;
     list)   profils | awk '{printf "%-12s %s\n", $1, $2}' ;;
