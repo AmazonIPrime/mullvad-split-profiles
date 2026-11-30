@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# msp : profils Mullvad par session (Linux).
+#
+#   vpn    = le trafic passe obligatoirement par le tunnel Mullvad
+#   direct = le programme et ses enfants sortent hors du tunnel
+#
+# Sous Linux, Mullvad exclut des PROCESSUS (cgroup), pas des chemins :
+# `mullvad-exclude <commande>` suffit et les processus enfants heritent.
+# msp ajoute les garde-fous : le profil vpn refuse de lancer si Mullvad
+# est coupe ou si le shell courant est lui-meme exclu du tunnel.
+
+set -euo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/msp"
+CONF_FILE="$CONF_DIR/profils.conf"
+CHECK_URL="https://am.i.mullvad.net/json"
+
+info()  { printf '\033[36m[msp] %s\033[0m\n' "$*" >&2; }
+warn()  { printf '\033[33m[msp] ATTENTION : %s\033[0m\n' "$*" >&2; }
+die()   { printf '\033[31m[msp] ERREUR : %s\033[0m\n' "$*" >&2; exit 1; }
+
+need_mullvad() {
+    command -v mullvad >/dev/null 2>&1 || die "CLI mullvad introuvable. Installez Mullvad VPN (https://mullvad.net)."
+}
+
+init_config() {
+    [ -f "$CONF_FILE" ] && return
+    mkdir -p "$CONF_DIR"
+    cat >"$CONF_FILE" <<'EOF'
+# msp : un profil par ligne, "nom = mode"
+# mode vpn    : trafic force dans le tunnel Mullvad (refuse de lancer si Mullvad est coupe)
+# mode direct : programme et enfants exclus du tunnel
+vpn = vpn
+direct = direct
+EOF
+}
+
+profils() {   # affiche "nom mode" par ligne
+    init_config
+    sed -nE 's/^[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*(vpn|direct)[[:space:]]*$/\1 \2/p' "$CONF_FILE"
+}
+
+mode_of() {
+    local m
+    m=$(profils | awk -v p="$1" '$1==p {print $2}')
+    [ -n "$m" ] || die "profil inconnu : '$1'. Profils : $(profils | awk '{print $1}' | paste -sd, -) (fichier : $CONF_FILE)"
+    echo "$m"
+}
+
+tunnel_state() {
+    need_mullvad
+    local s
+    if s=$(mullvad status --json 2>/dev/null) && [ -n "$s" ]; then
+        echo "$s" | sed -nE 's/.*"state"[[:space:]]*:[[:space:]]*"([a-z_]+)".*/\1/p' | head -n1
+    else
+        mullvad status | head -n1 | awk '{print tolower($1)}'
+    fi
+}
+
+self_excluded() {   # le shell courant est-il deja hors tunnel ?
+    grep -q 'mullvad-exclusions' /proc/self/cgroup 2>/dev/null
+}
+
+assert_vpn() {
+    local connect="$1" st
+    st=$(tunnel_state)
+    if [ "$st" != "connected" ] && [ "$connect" = 1 ]; then
+        info "Mullvad est '$st', connexion..."
+        mullvad connect --wait >/dev/null
+        st=$(tunnel_state)
+    fi
+    [ "$st" = "connected" ] || die "Mullvad n'est pas connecte (etat : $st). Lancez 'mullvad connect' ou ajoutez --connecter. Rien n'est lance pour eviter une fuite hors VPN."
+    self_excluded && die "ce terminal est lui-meme exclu du tunnel (lance via mullvad-exclude ou depuis un profil direct). Ouvrez un autre terminal."
+    return 0
+}
+
+need_exclude() {
+    command -v mullvad-exclude >/dev/null 2>&1 || die "mullvad-exclude introuvable (fourni avec le paquet Mullvad VPN)."
+}
+
+cmd_run() {
+    [ $# -ge 1 ] || die "usage : msp run <profil> [--connecter] [-- commande args]"
+    local profil="$1"; shift
+    local mode connect=0
+    mode=$(mode_of "$profil")
+    if [ "${1:-}" = "--connecter" ]; then connect=1; shift; fi
+    if [ "${1:-}" = "--" ]; then shift; fi
+    [ $# -ge 1 ] || set -- claude
+    command -v "$1" >/dev/null 2>&1 || die "commande introuvable : $1"
+
+    export MSP_PROFIL="$profil" MSP_MODE="$mode"
+    printf '\033]0;[%s] %s\007' "$profil" "$1" >&2 || true
+
+    if [ "$mode" = vpn ]; then
+        assert_vpn "$connect"
+        info "profil '$profil' (vpn) -> $*"
+        exec "$@"
+    else
+        need_exclude
+        info "profil '$profil' (direct) -> $*"
+        exec mullvad-exclude "$@"
+    fi
+}
+
+check_one() {
+    local profil="$1" mode out ip city country exit_ip via
+    mode=$(mode_of "$profil")
+    command -v curl >/dev/null 2>&1 || die "curl est requis pour msp check"
+    # sh -c : on verifie aussi que les processus enfants suivent le profil
+    if [ "$mode" = direct ]; then
+        need_exclude
+        out=$(mullvad-exclude sh -c "curl -s --max-time 15 '$CHECK_URL'") || true
+    else
+        self_excluded && warn "ce terminal est exclu du tunnel, le test vpn sera faux."
+        out=$(sh -c "curl -s --max-time 15 '$CHECK_URL'") || true
+    fi
+    [ -n "$out" ] || die "pas de reponse de $CHECK_URL"
+    j() { echo "$out" | sed -nE "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"?([^\",}]*)\"?.*/\1/p" | head -n1; }
+    ip=$(j ip); city=$(j city); country=$(j country); exit_ip=$(j mullvad_exit_ip)
+    if [ "$exit_ip" = true ]; then via=MULLVAD; else via="HORS MULLVAD"; fi
+    printf '%-10s %-7s sortie %-15s %s, %s  => %s\n' "$profil" "$mode" "$ip" "$city" "$country" "$via"
+    if { [ "$mode" = vpn ] && [ "$exit_ip" != true ]; } || { [ "$mode" = direct ] && [ "$exit_ip" = true ]; }; then
+        warn "le profil '$profil' ne sort PAS comme attendu."
+        return 2
+    fi
+    if [ "$mode" = direct ] && [ "$(tunnel_state)" != connected ]; then
+        info "Mullvad est coupe : tout sort en direct, test non significatif."
+    fi
+}
+
+cmd_check() {
+    if [ $# -ge 1 ]; then check_one "$1"; return; fi
+    local rc=0 p
+    for p in $(profils | awk '{print $1}'); do check_one "$p" || rc=$?; done
+    return $rc
+}
+
+cmd_status() {
+    echo "Mullvad      : $(tunnel_state)"
+    echo "Split tunnel : $(command -v mullvad-exclude >/dev/null 2>&1 && echo 'mullvad-exclude disponible' || echo 'mullvad-exclude ABSENT')"
+    self_excluded && echo "Ce terminal  : EXCLU du tunnel" || echo "Ce terminal  : dans le tunnel (si Mullvad connecte)"
+    echo "Profils      : ($CONF_FILE)"
+    profils | awk '{printf "  %-12s %s\n", $1, $2}'
+}
+
+aide() {
+    cat <<EOF
+msp : profils Mullvad par session
+
+  msp run <profil> [--connecter] [-- commande args...]   lance (defaut : claude)
+  msp check [profil]      IP de sortie vue depuis le profil (tous si vide)
+  msp status              etat Mullvad et profils
+  msp list                profils definis
+  msp config              ouvre $CONF_FILE
+
+Modes : vpn = force dans le tunnel (refuse si Mullvad est coupe)
+        direct = programme et enfants hors du tunnel (mullvad-exclude)
+EOF
+}
+
+verb="${1:-aide}"; [ $# -gt 0 ] && shift
+case "$verb" in
+    run)    cmd_run "$@" ;;
+    check)  cmd_check "$@" ;;
+    status) cmd_status ;;
+    list)   profils | awk '{printf "%-12s %s\n", $1, $2}' ;;
+    config) init_config; "${EDITOR:-nano}" "$CONF_FILE" ;;
+    *)      aide ;;
+esac
